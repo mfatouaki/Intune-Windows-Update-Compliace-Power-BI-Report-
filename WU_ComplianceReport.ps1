@@ -1,376 +1,322 @@
-﻿###############################################################################
-# WU_ComplianceReport.ps1
-# Version: 1.0
-# Date   : 2024-10-21
-# Author : Mehdi FATOUAKI
-###############################################################################
-# History:
-#  1.0: Original version
-###############################################################################
-# Required permissions:
-#  - Intune Service Administrator
-###############################################################################
-# IMPORTANT:
-#  - Ensure that the account running this script is not an admin account.
-#  - The script requires an active internet connection to download patch lists.
-###############################################################################
-# Script principles:
-#  Generates an Intune Patch Compliance report by performing the following steps:
-#   1. Prompt for the path to the Intune device data CSV file.
-#   2. Import Intune device data.
-#   3. Download and create the Microsoft Patch List.
-#   4. Calculate patch compliance status for each device.
-#   5. Generate and output the compliance report in CSV format.
-###############################################################################
+<#
+.SYNOPSIS
+    Builds a Windows Update compliance report from an Intune device export.
 
+.DESCRIPTION
+    1. Reads the Intune managed-device export (CSV produced by Intune-ExportInventory.ps1).
+    2. Scrapes the Microsoft "update history" pages to build the list of released
+       cumulative updates (KB, OS build, release date, type).
+    3. For every Windows major build, determines the REQUIRED update (latest security
+       update released at least -GraceDays ago) and compares each device against it.
+    4. Writes:
+         <OutputFolder>\IntuneUpdatesReport.csv        one row per device   (Power BI source)
+         <OutputFolder>\ComplianceHistory.csv          one row per run      (Power BI trend)
+         <OutputFolder>\PatchList.cache.csv            last good patch list (offline fallback)
 
-###############################################################################
-## Variables 
-###############################################################################
+    Compliance rules
+      Compliant      device build >= required build for its major build
+      Non-Compliant  device build <  required build, or its servicing branch no longer
+                     receives updates (latest security update older than -ServicingCutoffDays)
+      Unknown        build missing / not found in the Microsoft list (Insider, typo, non-Windows...)
 
-# User Input Section
-$DeviceList = "*.csv"
+.PARAMETER DeviceCsv
+    Path (wildcards allowed, newest file wins) of the Intune export.
 
-# Script Variables
-$WorkingFolder = "insert path here"    
-$startTime = Get-Date
-$Date = Get-Date -Format "MMMM dd, yyyy"
-$OutFileMP = "$WorkingFolder\MicrosoftPatchList.csv"
-$OutFileLP = "$WorkingFolder\MicrosoftLatestPatchList.csv"
-$MergeOverallFile = "$WorkingFolder\MergeOverallFile.csv"
-$IntuneUpdatesReport = "$WorkingFolder\Report\intuneupdatesreport.csv"
-$PatchingMonth = ""
-$PatchReleaseDays = 0
+.PARAMETER OutputFolder
+    Where reports, logs and the patch-list cache are written. Created if missing.
 
-$LogFile = "$WorkingFolder\Log\WindowsUpdateComplianceReport.log"
+.PARAMETER GraceDays
+    A security update only becomes "required" this many days after its release.
+    0 = required immediately. Typical values: 7 to 14.
 
-###############################################################################
-## Stript Start
-###############################################################################
+.PARAMETER StaleSyncDays
+    Devices that have not synced for more than this many days are flagged SyncState = Stale.
 
-# Start logging
-Start-Transcript -Path $LogFile -Append
+.PARAMETER ServicingCutoffDays
+    A servicing branch whose latest security update is older than this is considered
+    out of support, and its devices are Non-Compliant.
 
-# Create working folder if not present
-if (-not (Test-Path -Path $WorkingFolder)) {
-    New-Item -ItemType Directory -Path $WorkingFolder -Force
+.PARAMETER Offline
+    Do not call Microsoft; use PatchList.cache.csv from the last successful run.
+
+.EXAMPLE
+    .\WU_ComplianceReport.ps1 -DeviceCsv D:\Intune\Devices\*.csv -OutputFolder D:\Intune\Report -GraceDays 7
+
+.NOTES
+    Author  : Mehdi FATOUAKI
+    Version : 2.0  (2026-12-09)
+    History :
+      1.0  Original version
+      2.0  Parameters instead of hard-coded paths; scraper rewritten (the old
+           'supLeftNavLink' selector no longer exists on support.microsoft.com);
+           numeric build comparison; storage in real GB with invariant culture;
+           ISO dates; lookups via hashtables; history file for trending; offline cache.
+    Requires: Windows PowerShell 5.1 or PowerShell 7+, internet access to support.microsoft.com.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [string]$DeviceCsv,
+
+    [string]$OutputFolder = (Join-Path $PSScriptRoot 'Output'),
+
+    [ValidateRange(0, 90)]
+    [int]$GraceDays = 0,
+
+    [ValidateRange(1, 365)]
+    [int]$StaleSyncDays = 30,
+
+    [ValidateRange(30, 1000)]
+    [int]$ServicingCutoffDays = 120,
+
+    [switch]$Offline
+)
+
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+$inv = [Globalization.CultureInfo]::InvariantCulture
+$today = (Get-Date).Date
+
+# --- Paths --------------------------------------------------------------------
+foreach ($dir in $OutputFolder, (Join-Path $OutputFolder 'Log')) {
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
 }
+$ReportFile  = Join-Path $OutputFolder 'IntuneUpdatesReport.csv'
+$HistoryFile = Join-Path $OutputFolder 'ComplianceHistory.csv'
+$CacheFile   = Join-Path $OutputFolder 'PatchList.cache.csv'
+$LogFile     = Join-Path $OutputFolder ('Log\WUCompliance_{0:yyyyMMdd}.log' -f $today)
 
-###############################################################################
-Write-Host "Step 1: Import Intune Device Dump"
-###############################################################################
+Start-Transcript -Path $LogFile -Append | Out-Null
 
-$DevicesInfos = Import-Csv -Path $DeviceList |
-    Select-Object @{
-        Name = "DeviceId"; Expression = { $_.("id") }
-    }, @{
-        Name = "DeviceName"; Expression = { $_.("deviceName") }
-    }, @{
-        Name = "OSVersion"; Expression = { $_.("osVersion") }
-    }, @{
-        Name = "Primary user UPN"; Expression = { $_.("userPrincipalName") }
-    }, @{
-        Name = "Last Synch Date"; Expression = { $_.("lastSyncDateTime") }
-    }, @{
-        Name = "JoinType"; Expression = { $_.JoinType }
-    }, @{
-        Name = "Model"; Expression = { $_.Model }
-    }, @{
-        Name = "Total storage"; Expression = { $_.("totalStorageSpaceInBytes") }
-    }, @{
-        Name = "Free storage"; Expression = { $_.("freeStorageSpaceInBytes") }
-    }, @{
-        Name = "OS"; Expression = { $_.("operatingSystem") }
+try {
+    # --- Reference data -------------------------------------------------------
+    # Major build -> friendly OS name. Unknown builds fall back to "Build <n>".
+    $OsNames = @{
+        '10240' = 'Win10-1507'; '10586' = 'Win10-1511'; '14393' = 'Win10-1607'; '15063' = 'Win10-1703'
+        '16299' = 'Win10-1709'; '17134' = 'Win10-1803'; '17763' = 'Win10-1809'; '18362' = 'Win10-1903'
+        '18363' = 'Win10-1909'; '19041' = 'Win10-2004'; '19042' = 'Win10-20H2'; '19043' = 'Win10-21H1'
+        '19044' = 'Win10-21H2'; '19045' = 'Win10-22H2'
+        '22000' = 'Win11-21H2'; '22621' = 'Win11-22H2'; '22631' = 'Win11-23H2'; '26100' = 'Win11-24H2'
+        '26200' = 'Win11-25H2'; '26300' = 'Win11-26H2'; '28000' = 'Win11-26H1'
     }
 
-###############################################################################
-Write-Host "Step 2: Downloading and Creating Microsoft Patch List"
-###############################################################################
+    #region ---- Step 1: Microsoft patch list ----------------------------------
+    Write-Host 'Step 1/3: Building Microsoft patch list'
 
-$buildInfoArray = @()
+    function Get-MsPatchList {
+        $pages = @(
+            'https://aka.ms/Windows11UpdateHistory',
+            'https://support.microsoft.com/en-us/help/4043454'      # Windows 10
+        )
+        # The separator is an em dash; Windows PowerShell 5.1 may decode it as mojibake, hence ".{0,8}?".
+        # "December 8, 2026 - KB5135564 (OS Build 28000.3779) Preview"
+        # "December 08, 2026-KB5134642 (OS Builds 19045.7940 and 19044.7940)"
+        $rx = '^(?<date>[A-Za-z]+ \d{1,2}, \d{4}).{0,8}?(?<kb>KB\s*\d+)\s*\(OS Builds? (?<builds>[\d\.]+(?:\s*(?:,|and|&)\s*[\d\.]+)*)\)\s*(?<tag>.*)$'
+        $found = @{}
 
-# Add each Build and Operating System to the array
-"26100,Windows 11 24H2","22631,Windows 11 23H2","22623,Windows 11 22H2","22621,Windows 11 22H2 B1","22471,Windows 11 21H2","22468,Windows 11 21H2 B6","22463,Windows 11 21H2 B5",
-"22458,Windows 11 21H2 B4","22454,Windows 11 21H2 B3","22449,Windows 11 21H2 B2","22000,Windows 11 21H2 B1","21996,Windows 11 Dev",
-"19045,Windows 10 22H2","19044,Windows 10 21H2","19043,Windows 10 21H1","19042,Windows 10 20H2","19041,Windows 10 2004","19008,Windows 10 20H1",
-"18363,Windows 10 1909","18362,Windows 10 1903","17763,Windows 10 1809","17134,Windows 10 1803","16299,Windows 10 1709 FC","15254,Windows 10 1709",
-"15063,Windows 10 1703","14393,Windows 10 1607","10586,Windows 10 1511","10240,Windows 10 1507","9600,Windows 8.1",
-"7601,Windows 7" | ForEach-Object {
-    $buildInfo = New-Object -TypeName PSObject
-    $buildInfo | Add-Member -MemberType NoteProperty -Name "Build" -Value ($_ -split ",")[0]
-    $buildInfo | Add-Member -MemberType NoteProperty -Name "OperatingSystem" -Value ($_ -split ",")[1]
-    $buildInfoArray += $buildInfo
-}
-
-$CollectedData = $BuildDetails = $PatchDetails = $MajorBuilds = $LatestPatches = @()
-$BuildDetails = $buildInfoArray
-
-# Download Windows Master Patch List
-$URI = "https://aka.ms/Windows11UpdateHistory"
-$CollectedData += (Invoke-WebRequest -Uri $URI -UseBasicParsing -ErrorAction Continue).Links
-$URI = "https://support.microsoft.com/en-us/help/4043454"
-$CollectedData += (Invoke-WebRequest -Uri $URI -UseBasicParsing -ErrorAction Continue).Links
-
-# Filter Windows Master Patch List
-if ($CollectedData) {
-    $CollectedDataAll = ($CollectedData | Where-Object { $_.class -eq "supLeftNavLink" -and $_.outerHTML -notmatch "mobile" }).outerHTML
-    $CollectedData = ($CollectedData | Where-Object { $_.class -eq "supLeftNavLink" -and $_.outerHTML -match "KB" -and $_.outerHTML -notmatch "out-of-band" -and $_.outerHTML -notmatch "Preview" -and $_.outerHTML -notmatch "mobile" }).outerHTML
-    $PatchTuesdayOSBuilds = $CollectedData | ForEach-Object { if ($_ -match 'OS Build (\d+\.\d+)') { $matches[1] } }
-    $CollectedDataPreview = $CollectedDataAll | Select-String -Pattern '(?<=<a class="supLeftNavLink" data-bi-slot="\d+" href="\/en-us\/help\/\d+">).*?(?=<\/a>)' | ForEach-Object {
-        if ($_ -match 'KB' -and $_ -notmatch 'out-of-band' -and $_ -match 'Preview' -and $_ -notmatch 'mobile') { $_ }
-    }
-    $OSPreBuilds = [regex]::Matches($CollectedDataPreview, '\d+\.\d+').Value | Sort-Object -Unique
-    $PreviewOSBuilds = $OSPreBuilds -join "`n"
-    $CollectedDataOutofBand = $CollectedDataAll | Select-String -Pattern '(?<=<a class="supLeftNavLink" data-bi-slot="\d+" href="\/en-us\/help\/\d+">).*?(?=<\/a>)' | ForEach-Object {
-        if ($_ -match 'KB' -and $_ -match 'out-of-band' -and $_ -notmatch 'Preview' -and $_ -notmatch 'mobile') { $_ }
-    }
-    $OSOOBBuilds = [regex]::Matches($CollectedDataOutofBand, '\d+\.\d+').Value | Sort-Object -Unique
-    $OutofBandOSBuilds = $OSOOBBuilds -join "`n"
-}
-
-# Consolidate the Master Patch and Format the output
-foreach ($Line in $CollectedData) {
-    $ReleaseDate = $PatchID = ""
-    $Builds = @()
-    $ReleaseDate = (($Line.Split(">")[1]).Split("&")[0]).trim()
-    if ($ReleaseDate -match "build") { $ReleaseDate = ($ReleaseDate.split("-")[0]).trim() }
-    $PatchID = ($Line.Split(";-") | Where-Object { $_ -match "KB" }).trim()
-    $Builds = ($Line.Split(",) ") | Where-Object { $_ -like "*.*" }).trim()
-    foreach ($BLD in $Builds) {
-        $MjBld = $MnBld = ""
-        $MjBld = $BLD.Split(".")[0]
-        $MnBld = $BLD.Split(".")[1]
-        foreach ($Line1 in $BuildDetails) {
-            $BldNo = $OS = ""
-            $BldNo = $Line1.Build
-            $OS = $Line1.OperatingSystem
-            $MajorBuilds += $BldNo
-            if ($MjBld -eq $BldNo) { break }
-            else { $OS = "Unknown" }
-        }
-        $PatchDetails += [PSCustomObject] @{
-            OperatingSystem = $OS
-            Build           = $BLD
-            MajorBuild      = $MjBld
-            MinorBuild      = $MnBld
-            PatchID         = $PatchID
-            ReleaseDate     = $ReleaseDate
-        }
-    }
-}
-
-$MajorBuilds = $MajorBuilds | Select-Object -Unique | Sort-Object -Descending
-$PatchDetails = $PatchDetails | Select-Object OperatingSystem, Build, MajorBuild, MinorBuild, PatchID, ReleaseDate -Unique | Sort-Object MajorBuild, PatchID -Descending
-$PatchDetails | Export-Csv -Path $OutFileMP -NoTypeInformation
-
-# Finalize Patch List
-if ($PatchingMonth) {
-    foreach ($Bld in $MajorBuilds) {
-        $LatestPatches += $PatchDetails | Where-Object {
-            $_.MajorBuild -eq $Bld -and
-            $_.ReleaseDate -match $PatchingMonth.Year -and
-            $_.ReleaseDate -match $PatchingMonth.Month
-        } | Sort-Object PatchID -Descending | Select-Object -First 1
-    }
-} else {
-    $Today = Get-Date
-    $LatestDate = ($PatchDetails | Select-Object -First 1).ReleaseDate
-    $DiffDays = ([datetime]$Today - [datetime]$LatestDate).Days
-    if ([int]$DiffDays -gt [int]$PatchReleaseDays) {
-        foreach ($Bld in $MajorBuilds) {
-            $LatestPatches += $PatchDetails | Where-Object { $_.MajorBuild -eq $Bld } | Sort-Object PatchID -Descending | Select-Object -First 1
-        }
-    } else {
-        $Month = ((Get-Date).AddMonths(-1)).ToString("MMMM dd, yyyy").Split(" ,")[0]
-        $Year = ((Get-Date).AddMonths(-1)).ToString("MMMM dd, yyyy").Split(" ,")[1]
-        $PatchingMonth = [PSCustomObject]@{ Month = $Month; Year = $Year }
-        foreach ($Bld in $MajorBuilds) {
-            $LatestPatches += $PatchDetails | Where-Object {
-                $_.MajorBuild -eq $Bld -and
-                $_.ReleaseDate -match $PatchingMonth.Year -and
-                $_.ReleaseDate -match $PatchingMonth.Month
-            } | Sort-Object PatchID -Descending | Select-Object -First 1
-        }
-        # Adding Latest Patches for Other Builds Missing above
-        $M = ((Get-Date).ToString("MMMM dd, yyyy")).split(" ,")[0]
-        $Y = ((Get-Date).ToString("MMMM dd, yyyy")).split(" ,")[1]
-        foreach ($Bld1 in $MajorBuilds) {
-            $Found = 0
-            foreach ($Line in $LatestPatches) {
-                $Bld2 = ""
-                $Bld2 = $Line.MajorBuild
-                if ($Bld1 -eq $Bld2) { $Found = 1; break }
+        foreach ($url in $pages) {
+            Write-Host "  GET $url"
+            $html = $null
+            for ($try = 1; $try -le 3 -and -not $html; $try++) {
+                try {
+                    $html = (Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 60 -Headers @{ 'Accept-Language' = 'en-US' }).Content
+                } catch {
+                    Write-Warning "  attempt $try failed: $($_.Exception.Message)"
+                    Start-Sleep -Seconds (5 * $try)
+                }
             }
-            if ($Found -eq 0) {
-                $LatestPatches += $PatchDetails | Where-Object {
-                    $_.MajorBuild -eq $Bld1 -and
-                    $_.ReleaseDate -notlike "$M*$Y"
-                } | Sort-Object PatchID -Descending | Select-Object -First 1
+            if (-not $html) { throw "Cannot download $url" }
+
+            # Do not depend on a CSS class: every anchor whose text looks like an update title qualifies.
+            foreach ($m in [regex]::Matches($html, '(?is)<a\b[^>]*>(.*?)</a>')) {
+                $text = [Net.WebUtility]::HtmlDecode(($m.Groups[1].Value -replace '<[^>]+>', '')) -replace '\s+', ' '
+                $t = [regex]::Match($text.Trim(), $rx)
+                if (-not $t.Success) { continue }
+                if ($t.Groups['tag'].Value -match 'mobile') { continue }
+
+                $date = [datetime]::MinValue
+                if (-not [datetime]::TryParseExact($t.Groups['date'].Value, [string[]]@('MMMM d, yyyy', 'MMMM dd, yyyy'), $inv, [Globalization.DateTimeStyles]::None, [ref]$date)) { continue }
+
+                $type = if ($t.Groups['tag'].Value -match 'Preview')          { 'Preview' }
+                        elseif ($t.Groups['tag'].Value -match 'Out-of-band')  { 'OutOfBand' }
+                        else                                                  { 'Security' }
+                $kb = 'KB' + ($t.Groups['kb'].Value -replace '\D', '')
+
+                foreach ($b in [regex]::Matches($t.Groups['builds'].Value, '(\d{4,5})\.(\d+)')) {
+                    $key = $b.Value
+                    if ($found.ContainsKey($key)) { continue }
+                    $found[$key] = [pscustomobject]@{
+                        Build       = $key
+                        MajorBuild  = [int]$b.Groups[1].Value
+                        Revision    = [int]$b.Groups[2].Value
+                        KB          = $kb
+                        ReleaseDate = $date.ToString('yyyy-MM-dd')
+                        Type        = $type
+                    }
+                }
             }
         }
+        $found.Values
     }
-}
 
-$LatestPatches = $LatestPatches | Select-Object OperatingSystem, Build, MajorBuild, MinorBuild, PatchID, ReleaseDate, @{ Name = "OSVersion"; Expression = { "10.0.$($_.Build)" } }
-$LatestPatches | Export-Csv -Path $OutFileLP -NoTypeInformation
-
-# Determine most recent patch date
-$mostRecentDate = $LatestPatches | Sort-Object -Property ReleaseDate -Descending | Select-Object -First 1
-$patchtuesday = $mostRecentDate.ReleaseDate
-
-# Import all released patches
-$AllReleasedPatchs = Import-Csv -Path $OutFileMP
-$AllReleasedPatchs = $AllReleasedPatchs | Select-Object OperatingSystem, Build, MajorBuild, MinorBuild, PatchID, ReleaseDate, @{ Name = "OSVersion"; Expression = { "10.0.$($_.Build)" } }
-$AllReleasedPatchs | Export-Csv -Path $OutFileMP -NoTypeInformation
-
-# Create Intune Device Hardware Info
-$IntuneDeviceHardwareInfo = @()
-foreach ($AllReleasedPatch in $AllReleasedPatchs) {
-    $PatchStatus = if ($LatestPatches.OSversion -contains $AllReleasedPatch.osversion) { "Compliant" } else { "Non-Compliant" }
-    $timeSpan = (Get-Date).Subtract([DateTime]::ParseExact($AllReleasedPatch.ReleaseDate, "MMMM d, yyyy", [CultureInfo]::InvariantCulture))
-    $NotPatchSince = if ($PatchStatus -eq 'Compliant') { "Compliant" } else { $timeSpan.Days.ToString() + " days" }
-    $RequiredPatch = if ($PatchStatus -eq "Compliant") {
-        "Compliant"
-    } else {
-        $matchingPatch = $LatestPatches | Where-Object { $_.MajorBuild -eq $AllReleasedPatch.MajorBuild -and $_.OSVersion -eq $AllReleasedPatch.OSVersion }
-        if ($matchingPatch) { "Compliant" } else {
-            $latestMajorBuildPatches = $LatestPatches | Where-Object { $_.MajorBuild -eq $AllReleasedPatch.MajorBuild }
-            if ($latestMajorBuildPatches) {
-                $latestMajorBuildPatches.PatchID -join ", "
-            } else { "BNE" }
+    $patches = $null
+    if (-not $Offline) {
+        try {
+            $patches = @(Get-MsPatchList)
+            if ($patches.Count -lt 50) { throw "Only $($patches.Count) updates parsed - Microsoft page layout probably changed." }
+            $patches | Export-Csv -Path $CacheFile -NoTypeInformation -Encoding UTF8
+            Write-Host "  $($patches.Count) updates parsed, cache refreshed."
+        } catch {
+            Write-Warning "Patch list download failed: $($_.Exception.Message)"
+            $patches = $null
         }
     }
-
-    $IntuneDeviceHSProps = [ordered] @{
-        OperatingSystem = $AllReleasedPatch.OperatingSystem
-        OSVersion       = $AllReleasedPatch.OSVersion
-        Build           = $AllReleasedPatch.Build
-        MajorBuild      = $AllReleasedPatch.MajorBuild
-        MinorBuild      = $AllReleasedPatch.MinorBuild
-        PatchID         = $AllReleasedPatch.PatchID
-        ReleaseDate     = $AllReleasedPatch.ReleaseDate
-        PatchStatus     = $PatchStatus
-        NotPatchSince   = $NotPatchSince
-        RequiredPatch   = $RequiredPatch
+    if (-not $patches) {
+        if (-not (Test-Path $CacheFile)) { throw 'No patch list available (download failed and no cache exists).' }
+        Write-Warning "Using cached patch list ($((Get-Item $CacheFile).LastWriteTime))."
+        $patches = @(Import-Csv $CacheFile | ForEach-Object {
+            $_.MajorBuild = [int]$_.MajorBuild; $_.Revision = [int]$_.Revision; $_
+        })
     }
 
-    $IntuneDeviceHSobject = New-Object -Type PSObject -Property $IntuneDeviceHSProps
-    $IntuneDeviceHardwareInfo += $IntuneDeviceHSobject
-}
+    $patchByBuild = @{}
+    foreach ($p in $patches) { $patchByBuild[$p.Build] = $p }
 
-$FinalReport = $IntuneDeviceHardwareInfo | Select-Object OperatingSystem, OSVersion, Build, MajorBuild, MinorBuild, PatchID, ReleaseDate, PatchStatus, NotPatchSince, RequiredPatch
-$FinalReport | Export-Csv -Path $MergeOverallFile -NoTypeInformation
-
-###############################################################################
-Write-Host "Step 3: Generating Windows Updates Compliance Report"
-###############################################################################
-
-$compliantCount = 0
-$manualCheckCount = 0
-$nonCompliantCount = 0
-$complianceReport = @()
-$totalDevices = $DevicesInfos.Count
-$progress = 0
-
-foreach ($device in $DevicesInfos) {
-    $deviceName = $device."DeviceName"
-    $Model = $device.Model
-    $OS = $device.OS
-    $Totalstorage = ($device."Total storage" / 1024).ToString("N2")
-    $Freestorage = ($device."Free storage" / 1024).ToString("N2")
-    $deviceOSVersion = $device."OSVersion"
-if (-not [string]::IsNullOrWhiteSpace($deviceOSVersion) -and $deviceOSVersion -match "\.") {
-    $OSVersion = $deviceOSVersion.Split(".")[2]
-} else {
-    $OSVersion = "Unknown"
-}
-
-$OSVersionV = switch ($OSVersion) {
-    '10240' { 'Win10-1507' }
-    '10586' { 'Win10-1511' }
-    '14393' { 'Win10-1607' }
-    '15063' { 'Win10-1703' }
-    '16299' { 'Win10-1709' }
-    '17134' { 'Win10-1803' }
-    '17763' { 'Win10-1809' }
-    '18362' { 'Win10-1903' }
-    '18363' { 'Win10-1909' }
-    '19041' { 'Win10-2004' }
-    '19042' { 'Win10-20H2' }
-    '19043' { 'Win10-21H1' }
-    '19044' { 'Win10-21H2' }
-    '19045' { 'Win10-22H2' }
-    '22000' { 'Win11-21H2' }
-    '22621' { 'Win11-22H2' }
-    '22631' { 'Win11-23H2' }
-    '26100' { 'Win11-24H2' }
-    '0'     { 'No OS version' }
-    '7601'  { 'Win7-Or-Server' }
-    $null   { 'No OS version' }
-    default { $deviceOSVersion }
-}
-     
-    
-    $JoinType = $device.JoinType
-    $PrimaryUserUPN = $device."Primary user UPN"
-    $matchingPatch = $LatestPatches | Where-Object { $_.OSVersion -eq $deviceOSVersion }
-    $complianceStatus = if ($matchingPatch.OSVersion -ge $deviceOSVersion) { "Compliant" } else { "Non-Compliant" }
-    $notPatchSince = $FinalReport | Where-Object { $_.OSVersion -eq $deviceOSVersion } | Select-Object -ExpandProperty NotPatchSince
-    $notPatchSince = if ([string]::IsNullOrWhiteSpace($notPatchSince)) { "Manually Check" } else { $notPatchSince }
-    $PatchID = $FinalReport | Where-Object { $_.OSVersion -eq $deviceOSVersion } | Select-Object -ExpandProperty PatchID
-    $PatchID = if ([string]::IsNullOrWhiteSpace($PatchID)) { "Manually Check Installed KB" } else { $PatchID }
-    $ReleaseDate = $FinalReport | Where-Object { $_.OSVersion -eq $deviceOSVersion } | Select-Object -ExpandProperty ReleaseDate
-    $ReleaseDate = if ([string]::IsNullOrWhiteSpace($ReleaseDate)) { "Manually Check Release Date" } else { $ReleaseDate }
-    $RequiredPatch = $FinalReport | Where-Object { $_.OSVersion -eq $deviceOSVersion } | Select-Object -ExpandProperty RequiredPatch
-    $RequiredPatch = if ([string]::IsNullOrWhiteSpace($RequiredPatch)) { "Manually Check Required Patch" } else { $RequiredPatch }
-    $LastSynch = $device."Last Synch Date"
-
-    if ($RequiredPatch -eq "Compliant") { $compliantCount++ }
-    elseif ($RequiredPatch -eq "Manually Check Required Patch") { $manualCheckCount++ }
-    else { $nonCompliantCount++ }
-
-    $reportRow = [PSCustomObject] @{
-        "DeviceName"                 = $deviceName
-        "PrimaryUserUPN"             = $PrimaryUserUPN
-        "OS"                         = $OS
-        "Model"                      = $Model
-        "Totalstorage (GB)"          = $Totalstorage
-        "Freestorage (GB)"           = $Freestorage
-
-        "LastSynch"                  = $LastSynch
-        "OSVersion"                  = $OSVersionV
-        "InstalledKB"                = $PatchID
-        "InstalledKB_ReleaseDate"    = $ReleaseDate
-        "PatchingStatus"             = $complianceStatus
-        "DevcieNotPatchSince_InDays" = $notPatchSince
-        "Latest_RequiredPatch"       = $RequiredPatch
+    # Required update per major build = newest security update older than GraceDays
+    $required = @{}
+    $latestRelease = @{}
+    foreach ($grp in ($patches | Group-Object MajorBuild)) {
+        $sec = @($grp.Group | Where-Object Type -eq 'Security' |
+                 Sort-Object { [datetime]::ParseExact($_.ReleaseDate, 'yyyy-MM-dd', $inv) }, Revision -Descending)
+        if (-not $sec) { continue }
+        $latestRelease[[int]$grp.Name] = [datetime]::ParseExact($sec[0].ReleaseDate, 'yyyy-MM-dd', $inv)
+        $eligible = $sec | Where-Object { ([datetime]::ParseExact($_.ReleaseDate, 'yyyy-MM-dd', $inv)) -le $today.AddDays(-$GraceDays) } | Select-Object -First 1
+        if (-not $eligible) { $eligible = $sec[-1] }   # branch only has very recent updates
+        $required[[int]$grp.Name] = $eligible
     }
-    $complianceReport += $reportRow
-    $progress++
-    $percentComplete = [String]::Format("{0:0.00}", ($progress / $totalDevices) * 100)
-    Write-Progress -Activity "Generating WUfB Compliance Report" -Status "Progress: $percentComplete% Complete" -PercentComplete $percentComplete
+    #endregion
+
+    #region ---- Step 2: Intune devices ----------------------------------------
+    Write-Host 'Step 2/3: Reading Intune export'
+    $csv = Get-ChildItem -Path $DeviceCsv -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $csv) { throw "No file matches '$DeviceCsv'." }
+    Write-Host "  Using $($csv.FullName) ($($csv.LastWriteTime))"
+    $devices = @(Import-Csv -Path $csv.FullName)
+    if (-not $devices) { throw 'The device export is empty.' }
+    #endregion
+
+    #region ---- Step 3: Compliance --------------------------------------------
+    Write-Host 'Step 3/3: Calculating compliance'
+
+    function ConvertTo-GB([object]$Bytes) {
+        $n = 0.0
+        if ([double]::TryParse([string]$Bytes, 'Float', $inv, [ref]$n) -and $n -gt 0) { [math]::Round($n / 1GB, 1) } else { $null }
+    }
+
+    $report = New-Object System.Collections.Generic.List[object]
+    $i = 0
+    foreach ($d in $devices) {
+        $i++
+        if ($i % 200 -eq 0) { Write-Progress -Activity 'Compliance' -Status "$i / $($devices.Count)" -PercentComplete ($i * 100 / $devices.Count) }
+
+        # Build: 10.0.<major>.<revision>
+        $major = $null; $rev = $null
+        $m = [regex]::Match([string]$d.osVersion, '^\d+\.\d+\.(\d+)\.(\d+)$')
+        if ($m.Success) { $major = [int]$m.Groups[1].Value; $rev = [int]$m.Groups[2].Value }
+
+        $osVersion = if ($null -eq $major) { 'No OS version' }
+                     elseif ($OsNames.ContainsKey([string]$major)) { $OsNames[[string]$major] }
+                     else { "Build $major" }
+
+        $installed = $null; $req = $null
+        if ($null -ne $major) {
+            $installed = $patchByBuild["$major.$rev"]
+            $req       = $required[$major]
+        }
+
+        $status = 'Unknown'; $behind = $null
+        if ($req) {
+            if ($rev -ge $req.Revision) { $status = 'Compliant' } else { $status = 'Non-Compliant' }
+            # Branch no longer serviced -> cannot be compliant
+            if ($status -eq 'Compliant' -and ($today - $latestRelease[$major]).Days -gt $ServicingCutoffDays) { $status = 'Non-Compliant' }
+            $behind = @($patches | Where-Object { $_.MajorBuild -eq $major -and $_.Type -eq 'Security' -and $_.Revision -gt $rev -and ([datetime]::ParseExact($_.ReleaseDate, 'yyyy-MM-dd', $inv)) -le $today.AddDays(-$GraceDays) }).Count
+        }
+
+        $relDate = if ($installed) { [datetime]::ParseExact($installed.ReleaseDate, 'yyyy-MM-dd', $inv) } else { $null }
+
+        $sync = [datetime]::MinValue
+        $hasSync = [datetime]::TryParse([string]$d.lastSyncDateTime, $inv, ([Globalization.DateTimeStyles]'AssumeUniversal,AdjustToUniversal'), [ref]$sync)
+        $daysSinceSync = if ($hasSync) { [int]($today - $sync.ToLocalTime().Date).TotalDays } else { $null }
+
+        $totalGB = ConvertTo-GB $d.totalStorageSpaceInBytes
+        $freeGB  = ConvertTo-GB $d.freeStorageSpaceInBytes
+
+        $report.Add([pscustomobject][ordered]@{
+            DeviceName             = $d.deviceName
+            PrimaryUserUPN         = $d.userPrincipalName
+            OS                     = $d.operatingSystem
+            Manufacturer           = $d.manufacturer
+            Model                  = $d.model
+            SerialNumber           = $d.serialNumber
+            TotalStorageGB         = $totalGB
+            FreeStorageGB          = $freeGB
+            LastSync               = if ($hasSync) { $sync.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss') } else { $null }
+            DaysSinceSync          = $daysSinceSync
+            SyncState              = if ($null -eq $daysSinceSync -or $daysSinceSync -gt $StaleSyncDays) { 'Stale' } else { 'Active' }
+            OSBuild                = $d.osVersion
+            OSVersion              = $osVersion
+            InstalledKB            = if ($installed) { $installed.KB } elseif ($status -eq 'Unknown') { 'Unknown' } else { 'Not in MS list' }
+            InstalledKB_ReleaseDate = if ($relDate) { $relDate.ToString('yyyy-MM-dd') } else { $null }
+            InstalledPatchAgeDays  = if ($relDate) { [int]($today - $relDate).TotalDays } else { $null }
+            PatchingStatus         = $status
+            MissingUpdates         = if ($status -eq 'Compliant') { 0 } else { $behind }
+            RequiredKB             = if ($req) { $req.KB } else { 'Unknown' }
+            RequiredBuild          = if ($req) { $req.Build } else { 'Unknown' }
+            ReportDate             = $today.ToString('yyyy-MM-dd')
+        })
+    }
+    Write-Progress -Activity 'Compliance' -Completed
+
+    # Atomic write so Power BI never reads a half-written file
+    $tmp = "$ReportFile.tmp"
+    $report | Export-Csv -Path $tmp -NoTypeInformation -Encoding UTF8
+    Move-Item -Path $tmp -Destination $ReportFile -Force
+
+    # History row (replace today's row if the script is re-run)
+    $total      = $report.Count
+    $compliant  = @($report | Where-Object PatchingStatus -eq 'Compliant').Count
+    $nonComp    = @($report | Where-Object PatchingStatus -eq 'Non-Compliant').Count
+    $unknown    = @($report | Where-Object PatchingStatus -eq 'Unknown').Count
+    $pct        = if ($total) { [math]::Round($compliant * 100 / $total, 2) } else { 0 }
+
+    $history = @()
+    if (Test-Path $HistoryFile) { $history = @(Import-Csv $HistoryFile | Where-Object { $_.Date -ne $today.ToString('yyyy-MM-dd') }) }
+    $history += [pscustomobject][ordered]@{
+        Date = $today.ToString('yyyy-MM-dd'); Total = $total; Compliant = $compliant
+        NonCompliant = $nonComp; Unknown = $unknown
+        CompliancePct = $pct.ToString('0.00', $inv); GraceDays = $GraceDays
+    }
+    $history | Export-Csv -Path $HistoryFile -NoTypeInformation -Encoding UTF8
+    #endregion
+
+    Write-Host ''
+    Write-Host 'Summary'
+    Write-Host ("  Devices          : {0}" -f $total)
+    Write-Host ("  Compliant        : {0}" -f $compliant)
+    Write-Host ("  Non-Compliant    : {0}" -f $nonComp)
+    Write-Host ("  Unknown          : {0}" -f $unknown)
+    Write-Host ("  Compliance       : {0}%" -f $pct.ToString('0.00', $inv))
+    Write-Host ("  Report           : {0}" -f $ReportFile)
+    Write-Host ''
+    Write-Host 'Required updates used:'
+    $required.GetEnumerator() | Sort-Object Name -Descending | Where-Object { $OsNames.ContainsKey([string]$_.Name) } |
+        ForEach-Object { '  {0,-12} {1,-8} {2,-14} {3}' -f $OsNames[[string]$_.Name], $_.Value.KB, $_.Value.Build, $_.Value.ReleaseDate }
 }
-
-$complianceReport | Export-Csv -Path $IntuneUpdatesReport -NoTypeInformation
-$totalCount = $compliantCount + $manualCheckCount + $nonCompliantCount
-$compliancePercentage = "{0:N2}" -f ($compliantCount / $totalCount * 100)
-
-# Display summary
-Write-Host ""
-Write-Host "Summary"
-Write-Host "-Total Device Count: $totalCount"
-Write-Host "-Total Non-Compliant Device Count: $nonCompliantCount"
-Write-Host "-Total Manually Check Required Patch Device Count: $manualCheckCount"
-Write-Host "-Total Compliant Device Count: $compliantCount"
-Write-Host "-Patching Compliance Percentage: $compliancePercentage%"
-Write-Host ""
-Write-Host "$LatestDate, Intune Patching compliance Report is available at this location: $IntuneUpdatesReport"
-
-# Stop logging
-Stop-Transcript
-
-# Cleanup temporary files
-if (Test-Path $OutFileMP) { Remove-Item $OutFileMP }
-if (Test-Path $OutFileLP) { Remove-Item $OutFileLP }
-if (Test-Path $MergeOverallFile) { Remove-Item $MergeOverallFile }
-
+catch {
+    Write-Error $_
+    exit 1
+}
+finally {
+    Stop-Transcript | Out-Null
+}
